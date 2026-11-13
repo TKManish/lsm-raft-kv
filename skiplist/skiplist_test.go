@@ -307,8 +307,9 @@ func BenchmarkGetParallel(b *testing.B) {
 		list.Put(key, value)
 	}
 	b.ResetTimer()
+	var workers atomic.Int64
 	b.RunParallel(func(pb *testing.PB) {
-		i := 0
+		i := rand.New(rand.NewSource(workers.Add(1))).Intn(len(keys))
 		for pb.Next() {
 			list.Get(keys[i%len(keys)])
 			i++
