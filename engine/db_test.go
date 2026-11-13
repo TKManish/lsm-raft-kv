@@ -17,6 +17,15 @@ func openTest(t *testing.T, dir string, sync bool) *DB {
 	return db
 }
 
+func mustGet(t *testing.T, db *DB, key []byte) ([]byte, bool) {
+	t.Helper()
+	value, found, err := db.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value, found
+}
+
 func TestPutGetDelete(t *testing.T) {
 	db := openTest(t, t.TempDir(), false)
 	defer db.Close()
@@ -24,7 +33,7 @@ func TestPutGetDelete(t *testing.T) {
 	if err := db.Put([]byte("name"), []byte("manish")); err != nil {
 		t.Fatal(err)
 	}
-	value, found := db.Get([]byte("name"))
+	value, found := mustGet(t, db, []byte("name"))
 	if !found || string(value) != "manish" {
 		t.Fatalf("got %q found=%v", value, found)
 	}
@@ -32,7 +41,7 @@ func TestPutGetDelete(t *testing.T) {
 	if err := db.Put([]byte("name"), []byte("kumar")); err != nil {
 		t.Fatal(err)
 	}
-	value, _ = db.Get([]byte("name"))
+	value, _ = mustGet(t, db, []byte("name"))
 	if string(value) != "kumar" {
 		t.Fatalf("overwrite got %q", value)
 	}
@@ -40,10 +49,10 @@ func TestPutGetDelete(t *testing.T) {
 	if err := db.Delete([]byte("name")); err != nil {
 		t.Fatal(err)
 	}
-	if _, found := db.Get([]byte("name")); found {
+	if _, found := mustGet(t, db, []byte("name")); found {
 		t.Fatal("deleted key still found")
 	}
-	if _, found := db.Get([]byte("never")); found {
+	if _, found := mustGet(t, db, []byte("never")); found {
 		t.Fatal("unknown key found")
 	}
 }
@@ -62,14 +71,27 @@ func TestDataSurvivesReopen(t *testing.T) {
 
 	again := openTest(t, dir, true)
 	defer again.Close()
-	if value, found := again.Get([]byte("kept")); !found || string(value) != "yes" {
+	if value, found := mustGet(t, again, []byte("kept")); !found || string(value) != "yes" {
 		t.Fatalf("kept: %q found=%v", value, found)
 	}
-	if _, found := again.Get([]byte("removed")); found {
+	if _, found := mustGet(t, again, []byte("removed")); found {
 		t.Fatal("delete was lost on reopen")
 	}
-	if value, _ := again.Get([]byte("changed")); string(value) != "new" {
+	if value, _ := mustGet(t, again, []byte("changed")); string(value) != "new" {
 		t.Fatalf("changed: %q", value)
+	}
+}
+
+func TestUseAfterCloseFails(t *testing.T) {
+	db := openTest(t, t.TempDir(), false)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("k"), []byte("v")); err != ErrClosed {
+		t.Fatalf("put after close got %v want ErrClosed", err)
+	}
+	if err := db.Close(); err != ErrClosed {
+		t.Fatalf("second close got %v want ErrClosed", err)
 	}
 }
 
@@ -94,7 +116,7 @@ func TestModelWithReopens(t *testing.T) {
 			}
 			delete(model, key)
 		default:
-			value, found := db.Get([]byte(key))
+			value, found := mustGet(t, db, []byte(key))
 			want, exists := model[key]
 			if found != exists || (found && string(value) != want) {
 				t.Fatalf("step %d key %s got %q found=%v want %q exists=%v", step, key, value, found, want, exists)
@@ -106,7 +128,7 @@ func TestModelWithReopens(t *testing.T) {
 			}
 			db = openTest(t, dir, false)
 			for key, want := range model {
-				value, found := db.Get([]byte(key))
+				value, found := mustGet(t, db, []byte(key))
 				if !found || string(value) != want {
 					t.Fatalf("after reopen at step %d key %s got %q found=%v want %q", step, key, value, found, want)
 				}
@@ -133,7 +155,8 @@ func TestConcurrentWritersAndReaders(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if value, found := db.Get(key); !found || !bytes.Equal(value, key) {
+				value, found, err := db.Get(key)
+				if err != nil || !found || !bytes.Equal(value, key) {
 					t.Errorf("own write not visible: %s", key)
 					return
 				}
@@ -150,7 +173,7 @@ func TestConcurrentWritersAndReaders(t *testing.T) {
 	for writer := 0; writer < writers; writer++ {
 		for number := 0; number < perWriter; number++ {
 			key := []byte(fmt.Sprintf("w%d-%04d", writer, number))
-			if value, found := again.Get(key); !found || !bytes.Equal(value, key) {
+			if value, found := mustGet(t, again, key); !found || !bytes.Equal(value, key) {
 				t.Fatalf("missing after reopen: %s", key)
 			}
 		}
