@@ -20,6 +20,7 @@ type Stats struct {
 type Reader struct {
 	file       *os.File
 	dataEnd    uint64
+	size       int64
 	index      []indexEntry
 	bloom      *bloom.Filter
 	count      uint64
@@ -64,6 +65,7 @@ func openFile(file *os.File) (*Reader, error) {
 	reader := &Reader{
 		file:    file,
 		dataEnd: size - footerSize,
+		size:    info.Size(),
 		count:   binary.LittleEndian.Uint64(footer[32:40]),
 	}
 
@@ -117,6 +119,10 @@ func (r *Reader) Get(key []byte) (skiplist.Entry, bool, error) {
 
 func (r *Reader) Count() uint64 {
 	return r.count
+}
+
+func (r *Reader) Size() int64 {
+	return r.size
 }
 
 func (r *Reader) Stats() Stats {

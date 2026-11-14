@@ -76,6 +76,10 @@ func TestGetFindsEveryKeyAndNothingElse(t *testing.T) {
 	if reader.Count() != 500 {
 		t.Fatalf("count %d want 500", reader.Count())
 	}
+	info, err := os.Stat(path)
+	if err != nil || reader.Size() != info.Size() {
+		t.Fatalf("size %d but file is %v (%v)", reader.Size(), info, err)
+	}
 	if len(reader.index) < 20 {
 		t.Fatalf("only %d blocks, the test needs many", len(reader.index))
 	}

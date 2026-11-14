@@ -17,19 +17,31 @@ import (
 
 func smallOptions(memtableSize int64) Options {
 	return Options{
-		Sync:         false,
-		MemtableSize: memtableSize,
-		Table:        sstable.Options{BlockSize: 512, FalsePositiveRate: 0.01},
+		Sync:              false,
+		MemtableSize:      memtableSize,
+		CompactionTrigger: -1,
+		Table:             sstable.Options{BlockSize: 512, FalsePositiveRate: 0.01},
 	}
 }
 
-func openSmall(t *testing.T, dir string, memtableSize int64) *DB {
+func compactingOptions(memtableSize int64) Options {
+	options := smallOptions(memtableSize)
+	options.CompactionTrigger = 4
+	return options
+}
+
+func openWith(t *testing.T, dir string, options Options) *DB {
 	t.Helper()
-	db, err := Open(dir, smallOptions(memtableSize))
+	db, err := Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return db
+}
+
+func openSmall(t *testing.T, dir string, memtableSize int64) *DB {
+	t.Helper()
+	return openWith(t, dir, smallOptions(memtableSize))
 }
 
 func countFiles(t *testing.T, dir, suffix string) int {
@@ -248,8 +260,16 @@ func TestOpenReplaysSeveralLogsInOrder(t *testing.T) {
 }
 
 func TestModelWithFlushesAndReopens(t *testing.T) {
+	checkModelWithReopens(t, smallOptions(8<<10))
+}
+
+func TestModelWithCompactionAndReopens(t *testing.T) {
+	checkModelWithReopens(t, compactingOptions(8<<10))
+}
+
+func checkModelWithReopens(t *testing.T, options Options) {
 	dir := t.TempDir()
-	db := openSmall(t, dir, 8<<10)
+	db := openWith(t, dir, options)
 	model := map[string]string{}
 	random := rand.New(rand.NewSource(9))
 
@@ -278,7 +298,7 @@ func TestModelWithFlushesAndReopens(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			db = openSmall(t, dir, 8<<10)
+			db = openWith(t, dir, options)
 			for key, want := range model {
 				value, found := mustGet(t, db, []byte(key))
 				if !found || string(value) != want {
@@ -287,14 +307,22 @@ func TestModelWithFlushesAndReopens(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("finished with %d tables and %d flushes in the last session", db.Stats().Tables, db.Stats().Flushes)
+	t.Logf("finished with %d tables in the last session", db.Stats().Tables)
 	db.Close()
 }
 
 func TestReadersNeverLoseAcknowledgedKeysDuringFlushes(t *testing.T) {
+	checkReadersDuringBackgroundWork(t, smallOptions(4<<10))
+}
+
+func TestReadersNeverLoseAcknowledgedKeysDuringCompaction(t *testing.T) {
+	checkReadersDuringBackgroundWork(t, compactingOptions(4<<10))
+}
+
+func checkReadersDuringBackgroundWork(t *testing.T, options Options) {
 	const total = 6000
 	dir := t.TempDir()
-	db := openSmall(t, dir, 4<<10)
+	db := openWith(t, dir, options)
 
 	var written atomic.Int64
 	var stop atomic.Bool
@@ -331,7 +359,7 @@ func TestReadersNeverLoseAcknowledgedKeysDuringFlushes(t *testing.T) {
 	readers.Wait()
 
 	stats := db.Stats()
-	t.Logf("flushes %d, tables %d, writer stalls %d", stats.Flushes, stats.Tables, stats.Stalls)
+	t.Logf("flushes %d, compactions %d, tables %d, writer stalls %d", stats.Flushes, stats.Compactions, stats.Tables, stats.Stalls)
 	if stats.Flushes < 5 {
 		t.Fatalf("only %d flushes, the test needs many", stats.Flushes)
 	}

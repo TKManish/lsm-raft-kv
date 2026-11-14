@@ -11,35 +11,55 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/TKManish/lsm-raft-kv/merge"
 	"github.com/TKManish/lsm-raft-kv/skiplist"
 	"github.com/TKManish/lsm-raft-kv/sstable"
 	"github.com/TKManish/lsm-raft-kv/wal"
 )
 
-const defaultMemtableSize = 4 << 20
+const (
+	defaultMemtableSize      = 4 << 20
+	defaultCompactionTrigger = 4
+	similarSizeFactor        = 2
+)
 
 var ErrClosed = errors.New("engine: database is closed")
 
 type Options struct {
-	Sync         bool
-	MemtableSize int64
-	Table        sstable.Options
+	Sync              bool
+	MemtableSize      int64
+	CompactionTrigger int
+	Table             sstable.Options
 }
 
 func DefaultOptions() Options {
-	return Options{Sync: true, MemtableSize: defaultMemtableSize, Table: sstable.DefaultOptions()}
+	return Options{
+		Sync:              true,
+		MemtableSize:      defaultMemtableSize,
+		CompactionTrigger: defaultCompactionTrigger,
+		Table:             sstable.DefaultOptions(),
+	}
 }
 
 type Stats struct {
-	Flushes int
-	Stalls  int
-	Tables  int
+	Flushes         int
+	Stalls          int
+	Tables          int
+	Compactions     int
+	FlushBytes      int64
+	CompactionBytes int64
+}
+
+type table struct {
+	number uint64
+	size   int64
+	reader *sstable.Reader
 }
 
 type view struct {
 	active    *skiplist.List
 	immutable *skiplist.List
-	tables    []*sstable.Reader
+	tables    []*table
 }
 
 type DB struct {
@@ -47,25 +67,36 @@ type DB struct {
 	options Options
 	dropped int64
 
-	mu           sync.Mutex
-	changed      *sync.Cond
-	activeLog    *wal.Log
-	activeNumber uint64
-	frozenLog    *wal.Log
-	frozenNumber uint64
-	nextNumber   uint64
-	closed       bool
-	background   error
-	flushes      int
-	stalls       int
+	mu              sync.Mutex
+	changed         *sync.Cond
+	activeLog       *wal.Log
+	activeNumber    uint64
+	frozenLog       *wal.Log
+	frozenNumber    uint64
+	nextNumber      uint64
+	closed          bool
+	background      error
+	compactWanted   bool
+	flushes         int
+	stalls          int
+	compactions     int
+	flushBytes      int64
+	compactionBytes int64
 
-	current     atomic.Pointer[view]
-	flusherDone chan struct{}
+	compactMu      sync.Mutex
+	compactionStep func()
+
+	current       atomic.Pointer[view]
+	flusherDone   chan struct{}
+	compactorDone chan struct{}
 }
 
 func Open(dir string, options Options) (*DB, error) {
 	if options.MemtableSize <= 0 {
 		options.MemtableSize = defaultMemtableSize
+	}
+	if options.CompactionTrigger == 0 {
+		options.CompactionTrigger = defaultCompactionTrigger
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -123,35 +154,38 @@ func Open(dir string, options Options) (*DB, error) {
 		}
 	}
 
-	var readers []*sstable.Reader
+	var tables []*table
 	for index := len(tableNumbers) - 1; index >= 0; index-- {
 		reader, err := sstable.Open(tablePath(dir, tableNumbers[index]))
 		if err != nil {
-			closeTables(readers)
+			closeTables(tables)
 			return nil, err
 		}
-		readers = append(readers, reader)
+		tables = append(tables, &table{number: tableNumbers[index], size: reader.Size(), reader: reader})
 	}
 
 	activeNumber := highest + 1
 	activeLog, err := wal.Open(logPath(dir, activeNumber), options.Sync, func(wal.Record) {})
 	if err != nil {
-		closeTables(readers)
+		closeTables(tables)
 		return nil, err
 	}
 
 	db := &DB{
-		dir:          dir,
-		options:      options,
-		dropped:      dropped,
-		activeLog:    activeLog,
-		activeNumber: activeNumber,
-		nextNumber:   activeNumber + 1,
-		flusherDone:  make(chan struct{}),
+		dir:           dir,
+		options:       options,
+		dropped:       dropped,
+		activeLog:     activeLog,
+		activeNumber:  activeNumber,
+		nextNumber:    activeNumber + 1,
+		compactWanted: options.CompactionTrigger > 0,
+		flusherDone:   make(chan struct{}),
+		compactorDone: make(chan struct{}),
 	}
 	db.changed = sync.NewCond(&db.mu)
-	db.current.Store(&view{active: skiplist.New(), tables: readers})
+	db.current.Store(&view{active: skiplist.New(), tables: tables})
 	go db.flushLoop()
+	go db.compactLoop()
 	return db, nil
 }
 
@@ -192,7 +226,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 		}
 	}
 	for _, table := range snapshot.tables {
-		entry, found, err := table.Get(key)
+		entry, found, err := table.reader.Get(key)
 		if err != nil {
 			return nil, false, err
 		}
@@ -231,10 +265,29 @@ func (db *DB) Flush() error {
 	}
 }
 
+func (db *DB) Compact() error {
+	for {
+		compacted, err := db.compactOnce()
+		if err != nil {
+			return err
+		}
+		if !compacted {
+			return nil
+		}
+	}
+}
+
 func (db *DB) Stats() Stats {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return Stats{Flushes: db.flushes, Stalls: db.stalls, Tables: len(db.current.Load().tables)}
+	return Stats{
+		Flushes:         db.flushes,
+		Stalls:          db.stalls,
+		Tables:          len(db.current.Load().tables),
+		Compactions:     db.compactions,
+		FlushBytes:      db.flushBytes,
+		CompactionBytes: db.compactionBytes,
+	}
 }
 
 func (db *DB) DroppedOnOpen() int64 {
@@ -254,6 +307,7 @@ func (db *DB) Close() error {
 	db.changed.Broadcast()
 	db.mu.Unlock()
 	<-db.flusherDone
+	<-db.compactorDone
 
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -328,7 +382,7 @@ func (db *DB) flushLoop() {
 		number := db.frozenNumber
 		db.mu.Unlock()
 
-		reader, err := db.buildTable(number, frozen)
+		flushed, err := db.buildTable(number, frozen)
 
 		db.mu.Lock()
 		if err != nil {
@@ -338,11 +392,15 @@ func (db *DB) flushLoop() {
 			return
 		}
 		snapshot := db.current.Load()
-		tables := append([]*sstable.Reader{reader}, snapshot.tables...)
+		tables := append([]*table{flushed}, snapshot.tables...)
 		db.current.Store(&view{active: snapshot.active, tables: tables})
 		frozenLog := db.frozenLog
 		db.frozenLog = nil
 		db.flushes++
+		db.flushBytes += flushed.size
+		if db.options.CompactionTrigger > 0 {
+			db.compactWanted = true
+		}
 		db.changed.Broadcast()
 		db.mu.Unlock()
 
@@ -351,12 +409,176 @@ func (db *DB) flushLoop() {
 	}
 }
 
-func (db *DB) buildTable(number uint64, list *skiplist.List) (*sstable.Reader, error) {
+func (db *DB) compactLoop() {
+	defer close(db.compactorDone)
+	for {
+		db.mu.Lock()
+		for !db.compactWanted && !db.closed {
+			db.changed.Wait()
+		}
+		if db.closed {
+			db.mu.Unlock()
+			return
+		}
+		db.compactWanted = false
+		db.mu.Unlock()
+
+		for {
+			compacted, err := db.compactOnce()
+			if err != nil {
+				db.mu.Lock()
+				db.background = err
+				db.changed.Broadcast()
+				db.mu.Unlock()
+				return
+			}
+			if !compacted || db.isClosed() {
+				break
+			}
+		}
+	}
+}
+
+func (db *DB) isClosed() bool {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.closed
+}
+
+func (db *DB) compactOnce() (bool, error) {
+	db.compactMu.Lock()
+	defer db.compactMu.Unlock()
+
+	trigger := db.options.CompactionTrigger
+	if trigger <= 0 {
+		trigger = defaultCompactionTrigger
+	}
+
+	db.mu.Lock()
+	snapshot := db.current.Load()
+	start, end, found := pickRun(snapshot.tables, trigger)
+	if !found {
+		db.mu.Unlock()
+		return false, nil
+	}
+	inputs := append([]*table(nil), snapshot.tables[start:end]...)
+	dropTombstones := end == len(snapshot.tables)
+	db.mu.Unlock()
+
+	merged, err := db.mergeTables(inputs, dropTombstones)
+	if err != nil {
+		return false, err
+	}
+
+	db.mu.Lock()
+	snapshot = db.current.Load()
+	position := -1
+	for index, candidate := range snapshot.tables {
+		if candidate == inputs[0] {
+			position = index
+			break
+		}
+	}
+	if position < 0 {
+		db.mu.Unlock()
+		return false, errors.New("engine: compaction inputs vanished from the table list")
+	}
+	tables := make([]*table, 0, len(snapshot.tables)-len(inputs)+1)
+	tables = append(tables, snapshot.tables[:position]...)
+	tables = append(tables, merged)
+	tables = append(tables, snapshot.tables[position+len(inputs):]...)
+	db.current.Store(&view{active: snapshot.active, immutable: snapshot.immutable, tables: tables})
+	db.compactions++
+	db.compactionBytes += merged.size
+	db.changed.Broadcast()
+	db.mu.Unlock()
+
+	for index := len(inputs) - 2; index >= 0; index-- {
+		if err := os.Remove(tablePath(db.dir, inputs[index].number)); err != nil {
+			return false, err
+		}
+		db.step()
+	}
+	return true, nil
+}
+
+func (db *DB) mergeTables(inputs []*table, dropTombstones bool) (*table, error) {
+	oldest := inputs[len(inputs)-1]
+	path := tablePath(db.dir, oldest.number)
+
+	expected := 0
+	sources := make([]merge.Source, len(inputs))
+	for index, input := range inputs {
+		expected += int(input.reader.Count())
+		iterator := input.reader.NewIterator()
+		iterator.First()
+		sources[index] = iterator
+	}
+	merged := merge.New(sources, dropTombstones)
+
+	writer, err := sstable.NewWriter(path, expected, db.options.Table)
+	if err != nil {
+		return nil, err
+	}
+	for ; merged.Valid(); merged.Next() {
+		if err := writer.Add(merged.Entry()); err != nil {
+			writer.Abort()
+			return nil, err
+		}
+	}
+	if err := merged.Err(); err != nil {
+		writer.Abort()
+		return nil, err
+	}
+	if err := writer.Finish(); err != nil {
+		return nil, err
+	}
+	reader, err := sstable.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	db.step()
+	return &table{number: oldest.number, size: reader.Size(), reader: reader}, nil
+}
+
+func (db *DB) step() {
+	if db.compactionStep != nil {
+		db.compactionStep()
+	}
+}
+
+func pickRun(tables []*table, trigger int) (int, int, bool) {
+	if trigger < 2 {
+		return 0, 0, false
+	}
+	for start := 0; start+trigger <= len(tables); start++ {
+		smallest := tables[start].size
+		largest := tables[start].size
+		for _, candidate := range tables[start : start+trigger] {
+			if candidate.size < smallest {
+				smallest = candidate.size
+			}
+			if candidate.size > largest {
+				largest = candidate.size
+			}
+		}
+		if largest <= similarSizeFactor*smallest {
+			return start, start + trigger, true
+		}
+	}
+	return 0, 0, false
+}
+
+func (db *DB) buildTable(number uint64, list *skiplist.List) (*table, error) {
 	path := tablePath(db.dir, number)
 	if err := writeTable(path, list, db.options.Table); err != nil {
 		return nil, err
 	}
-	return sstable.Open(path)
+	reader, err := sstable.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	return &table{number: number, size: reader.Size(), reader: reader}, nil
 }
 
 func writeTable(path string, list *skiplist.List, options sstable.Options) error {
@@ -390,9 +612,9 @@ func resolve(entry skiplist.Entry) ([]byte, bool, error) {
 	return entry.Value, true, nil
 }
 
-func closeTables(tables []*sstable.Reader) {
-	for _, table := range tables {
-		table.Close()
+func closeTables(tables []*table) {
+	for _, candidate := range tables {
+		candidate.reader.Close()
 	}
 }
 

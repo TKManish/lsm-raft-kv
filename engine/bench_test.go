@@ -47,47 +47,48 @@ func BenchmarkPutSyncEveryWrite(b *testing.B) {
 	benchmarkPut(b, true)
 }
 
-func loadedDatabase(b *testing.B) (*DB, int) {
+func loadedDatabase(b *testing.B, trigger int) (*DB, int) {
 	const keys = 300000
-	db, err := Open(benchDirectory(b), Options{Sync: false, MemtableSize: 1 << 20})
+	db, err := Open(benchDirectory(b), Options{Sync: false, MemtableSize: 1 << 20, CompactionTrigger: trigger})
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { db.Close() })
 	value := make([]byte, 100)
-	for i := 0; i < keys; i++ {
-		if err := db.Put(benchKey(i*2), value); err != nil {
+	for _, number := range rand.New(rand.NewSource(7)).Perm(keys) {
+		if err := db.Put(benchKey(number*2), value); err != nil {
 			b.Fatal(err)
 		}
 	}
 	if err := db.Flush(); err != nil {
 		b.Fatal(err)
 	}
+	if trigger > 0 {
+		if err := db.Compact(); err != nil {
+			b.Fatal(err)
+		}
+	}
 	return db, keys
 }
 
-func BenchmarkGetPresentAcrossTables(b *testing.B) {
-	db, keys := loadedDatabase(b)
+func benchmarkGet(b *testing.B, trigger int, present bool) {
+	db, keys := loadedDatabase(b, trigger)
 	order := rand.New(rand.NewSource(1)).Perm(keys)
-	b.ReportMetric(float64(db.Stats().Tables), "tables")
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		key := benchKey(order[i%keys] * 2)
-		if _, found, err := db.Get(key); err != nil || !found {
-			b.Fatalf("key missing: found=%v err=%v", found, err)
+		number := order[i%keys] * 2
+		if !present {
+			number++
 		}
-	}
-}
-
-func BenchmarkGetMissAcrossTables(b *testing.B) {
-	db, keys := loadedDatabase(b)
-	order := rand.New(rand.NewSource(2)).Perm(keys)
-	b.ReportMetric(float64(db.Stats().Tables), "tables")
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		key := benchKey(order[i%keys]*2 + 1)
-		if _, found, err := db.Get(key); err != nil || found {
+		if _, found, err := db.Get(benchKey(number)); err != nil || found != present {
 			b.Fatalf("unexpected result: found=%v err=%v", found, err)
 		}
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(db.Stats().Tables), "tables")
 }
+
+func BenchmarkGetPresentWithoutCompaction(b *testing.B) { benchmarkGet(b, -1, true) }
+func BenchmarkGetPresentWithCompaction(b *testing.B)    { benchmarkGet(b, 4, true) }
+func BenchmarkGetMissWithoutCompaction(b *testing.B)    { benchmarkGet(b, -1, false) }
+func BenchmarkGetMissWithCompaction(b *testing.B)       { benchmarkGet(b, 4, false) }

@@ -30,3 +30,7 @@ func (it *Iterator) Valid() bool {
 func (it *Iterator) Entry() Entry {
 	return entryOf(it.current)
 }
+
+func (it *Iterator) Err() error {
+	return nil
+}
