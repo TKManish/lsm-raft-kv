@@ -92,3 +92,21 @@ func BenchmarkGetPresentWithoutCompaction(b *testing.B) { benchmarkGet(b, -1, tr
 func BenchmarkGetPresentWithCompaction(b *testing.B)    { benchmarkGet(b, 4, true) }
 func BenchmarkGetMissWithoutCompaction(b *testing.B)    { benchmarkGet(b, -1, false) }
 func BenchmarkGetMissWithCompaction(b *testing.B)       { benchmarkGet(b, 4, false) }
+
+func benchmarkScan(b *testing.B, trigger int, width int) {
+	db, keys := loadedDatabase(b, trigger)
+	order := rand.New(rand.NewSource(3)).Perm(keys - width)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := order[i%len(order)] * 2
+		pairs, err := db.Scan(benchKey(start), nil, width)
+		if err != nil || len(pairs) != width {
+			b.Fatalf("got %d pairs err=%v", len(pairs), err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(db.Stats().Tables), "tables")
+}
+
+func BenchmarkScan100WithoutCompaction(b *testing.B) { benchmarkScan(b, -1, 100) }
+func BenchmarkScan100WithCompaction(b *testing.B)    { benchmarkScan(b, 4, 100) }
