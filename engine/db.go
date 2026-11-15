@@ -215,6 +215,43 @@ func (db *DB) Delete(key []byte) error {
 	return nil
 }
 
+type Mutation struct {
+	Key    []byte
+	Value  []byte
+	Delete bool
+}
+
+func (db *DB) Write(mutations []Mutation) error {
+	if len(mutations) == 0 {
+		return nil
+	}
+	records := make([]wal.Record, len(mutations))
+	for index, mutation := range mutations {
+		if mutation.Delete {
+			records[index] = wal.Record{Op: wal.OpDelete, Key: mutation.Key}
+		} else {
+			records[index] = wal.Record{Op: wal.OpPut, Key: mutation.Key, Value: mutation.Value}
+		}
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.makeRoom(); err != nil {
+		return err
+	}
+	if err := db.activeLog.AppendBatch(records); err != nil {
+		return err
+	}
+	active := db.current.Load().active
+	for _, mutation := range mutations {
+		if mutation.Delete {
+			active.Delete(mutation.Key)
+		} else {
+			active.Put(mutation.Key, mutation.Value)
+		}
+	}
+	return nil
+}
+
 func (db *DB) Get(key []byte) ([]byte, bool, error) {
 	snapshot := db.current.Load()
 	if entry, found := snapshot.active.Get(key); found {

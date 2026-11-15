@@ -17,7 +17,10 @@ type Op byte
 const (
 	OpPut    Op = 1
 	OpDelete Op = 2
+	opBatch  Op = 3
 )
+
+const batchItemPrefix = 9
 
 const (
 	headerSize    = 8
@@ -107,8 +110,35 @@ func (l *Log) Append(record Record) error {
 	if payloadPrefix+len(record.Key)+len(record.Value) > maxPayloadSize {
 		return ErrTooLarge
 	}
-	buffer := encode(record)
+	return l.write(encode(record))
+}
 
+func (l *Log) AppendBatch(records []Record) error {
+	if len(records) == 0 {
+		return nil
+	}
+	size := 0
+	for _, record := range records {
+		if record.Op != OpPut && record.Op != OpDelete {
+			return ErrUnknownOp
+		}
+		size += batchItemPrefix + len(record.Key) + len(record.Value)
+	}
+	if payloadPrefix+size > maxPayloadSize {
+		return ErrTooLarge
+	}
+	body := make([]byte, 0, size)
+	for _, record := range records {
+		body = append(body, byte(record.Op))
+		body = binary.LittleEndian.AppendUint32(body, uint32(len(record.Key)))
+		body = binary.LittleEndian.AppendUint32(body, uint32(len(record.Value)))
+		body = append(body, record.Key...)
+		body = append(body, record.Value...)
+	}
+	return l.write(encode(Record{Op: opBatch, Value: body}))
+}
+
+func (l *Log) write(buffer []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
@@ -197,21 +227,56 @@ func encode(record Record) []byte {
 	return buffer
 }
 
-func decode(payload []byte) (Record, bool) {
+func decode(payload []byte) ([]Record, bool) {
 	if len(payload) < payloadPrefix {
-		return Record{}, false
+		return nil, false
 	}
 	op := Op(payload[0])
-	if op != OpPut && op != OpDelete {
-		return Record{}, false
+	if op != OpPut && op != OpDelete && op != opBatch {
+		return nil, false
 	}
 	keyLength := int(binary.LittleEndian.Uint32(payload[1:5]))
 	if keyLength > len(payload)-payloadPrefix {
-		return Record{}, false
+		return nil, false
 	}
 	key := payload[payloadPrefix : payloadPrefix+keyLength]
 	value := payload[payloadPrefix+keyLength:]
-	return Record{Op: op, Key: key, Value: value}, true
+	if op == opBatch {
+		if keyLength != 0 {
+			return nil, false
+		}
+		return decodeBatch(value)
+	}
+	return []Record{{Op: op, Key: key, Value: value}}, true
+}
+
+func decodeBatch(body []byte) ([]Record, bool) {
+	var records []Record
+	for len(body) > 0 {
+		if len(body) < batchItemPrefix {
+			return nil, false
+		}
+		op := Op(body[0])
+		if op != OpPut && op != OpDelete {
+			return nil, false
+		}
+		keyLength := uint64(binary.LittleEndian.Uint32(body[1:5]))
+		valueLength := uint64(binary.LittleEndian.Uint32(body[5:9]))
+		rest := body[batchItemPrefix:]
+		if keyLength+valueLength > uint64(len(rest)) {
+			return nil, false
+		}
+		records = append(records, Record{
+			Op:    op,
+			Key:   rest[:keyLength],
+			Value: rest[keyLength : keyLength+valueLength],
+		})
+		body = rest[keyLength+valueLength:]
+	}
+	if len(records) == 0 {
+		return nil, false
+	}
+	return records, true
 }
 
 func replay(file *os.File, apply func(Record)) (int64, error) {
@@ -235,11 +300,13 @@ func replay(file *os.File, apply func(Record)) (int64, error) {
 		if sum != binary.LittleEndian.Uint32(header[0:4]) {
 			return offset, nil
 		}
-		record, ok := decode(payload)
+		records, ok := decode(payload)
 		if !ok {
 			return offset, nil
 		}
-		apply(record)
+		for _, record := range records {
+			apply(record)
+		}
 		offset += headerSize + int64(length)
 	}
 }
