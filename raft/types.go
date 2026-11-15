@@ -93,6 +93,7 @@ type Status struct {
 	ID          int
 	Term        uint64
 	Role        Role
+	Leader      int
 	LastIndex   uint64
 	CommitIndex uint64
 	Applied     uint64

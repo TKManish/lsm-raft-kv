@@ -17,6 +17,7 @@ type Node struct {
 	mu          sync.Mutex
 	applyReady  *sync.Cond
 	role        Role
+	leader      int
 	term        uint64
 	votedFor    int
 	log         []Entry
@@ -44,6 +45,7 @@ func NewNode(id, size int, storage *Storage, state PersistentState, transport Tr
 		storage:    storage,
 		applyOut:   applyOut,
 		role:       Follower,
+		leader:     -1,
 		term:       state.Term,
 		votedFor:   state.VotedFor,
 		log:        state.Log,
@@ -94,6 +96,7 @@ func (n *Node) Status() Status {
 		ID:          n.id,
 		Term:        n.term,
 		Role:        n.role,
+		Leader:      n.leader,
 		LastIndex:   n.lastIndex(),
 		CommitIndex: n.commitIndex,
 		Applied:     n.lastApplied,
@@ -169,6 +172,7 @@ func (n *Node) adoptTerm(term uint64) {
 	n.term = term
 	n.votedFor = -1
 	n.role = Follower
+	n.leader = -1
 	n.saveState()
 }
 
@@ -198,6 +202,7 @@ func (n *Node) tickLoop() {
 
 func (n *Node) startElection() {
 	n.role = Candidate
+	n.leader = -1
 	n.term++
 	n.votedFor = n.id
 	if !n.saveState() {
@@ -247,6 +252,7 @@ func (n *Node) askForVote(peer int, args VoteArgs) {
 
 func (n *Node) becomeLeader() {
 	n.role = Leader
+	n.leader = n.id
 	for peer := 0; peer < n.size; peer++ {
 		n.nextIndex[peer] = n.lastIndex() + 1
 		n.matchIndex[peer] = 0
@@ -447,6 +453,7 @@ func (n *Node) HandleAppend(args AppendArgs) (AppendReply, error) {
 		}
 	}
 	n.role = Follower
+	n.leader = args.LeaderID
 	n.resetDeadline()
 
 	if args.PrevLogIndex > n.lastIndex() {

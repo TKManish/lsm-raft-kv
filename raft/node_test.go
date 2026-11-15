@@ -361,3 +361,34 @@ func TestNewLeaderCommitsEarlierEntriesOnItsOwn(t *testing.T) {
 		t.Fatalf("new leader committed only up to %d, entries up to %d were replicated everywhere", c.node(next).Status().CommitIndex, last)
 	}
 }
+
+func TestEveryNodeLearnsWhoTheLeaderIs(t *testing.T) {
+	c := newCluster(t, 3, fastConfig())
+	leader := c.waitLeader(c.everyone())
+	if !waitFor(5*time.Second, func() bool {
+		for id := 0; id < 3; id++ {
+			if c.node(id).Status().Leader != leader {
+				return false
+			}
+		}
+		return true
+	}) {
+		for id := 0; id < 3; id++ {
+			t.Logf("node %d believes leader is %d", id, c.node(id).Status().Leader)
+		}
+		t.Fatalf("not every node learned that %d is the leader", leader)
+	}
+	c.crash(leader)
+	rest := without(c.everyone(), leader)
+	next := c.waitLeader(rest)
+	if !waitFor(5*time.Second, func() bool {
+		for _, id := range rest {
+			if c.node(id).Status().Leader != next {
+				return false
+			}
+		}
+		return true
+	}) {
+		t.Fatalf("the survivors did not learn about the new leader %d", next)
+	}
+}
