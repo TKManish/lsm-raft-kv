@@ -11,9 +11,16 @@ import (
 	"github.com/TKManish/lsm-raft-kv/linear"
 )
 
+type store interface {
+	Put(key, value []byte) error
+	Append(key, value []byte) error
+	Delete(key []byte) error
+	Get(key []byte) ([]byte, bool, error)
+}
+
 type recordedClerk struct {
 	id       int
-	clerk    *Clerk
+	clerk    store
 	recorder *linear.Recorder
 }
 
@@ -103,28 +110,7 @@ func TestHistoryUnderPartitionsAndCrashesIsLinearizable(t *testing.T) {
 		default:
 		}
 		step++
-		switch step % 6 {
-		case 0:
-			c.network.Heal()
-			c.network.Isolate(step%5, 5)
-		case 1:
-			c.network.Heal()
-		case 2:
-			id := (step / 2) % 5
-			if !down[id] && len(down) < 2 {
-				c.crash(id)
-				down[id] = true
-			}
-		case 3:
-			c.network.Heal()
-			c.network.Partition([]int{step % 5, (step + 1) % 5}, []int{(step + 2) % 5, (step + 3) % 5, (step + 4) % 5})
-		case 4:
-			for id := range down {
-				c.start(id)
-				delete(down, id)
-				break
-			}
-		}
+		c.disturb(step, down)
 		time.Sleep(time.Duration(60+step%5*30) * time.Millisecond)
 	}
 	c.network.Heal()

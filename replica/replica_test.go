@@ -190,6 +190,44 @@ func (c *testCluster) localValue(id int, key string) string {
 	return string(value)
 }
 
+func (c *testCluster) disturb(step int, down map[int]bool) {
+	n := c.size
+	switch step % 6 {
+	case 0:
+		c.network.Heal()
+		c.network.Isolate(step%n, n)
+	case 1:
+		c.network.Heal()
+	case 2:
+		id := (step / 2) % n
+		if !down[id] && len(down) < (n-1)/2 {
+			c.crash(id)
+			down[id] = true
+		}
+	case 3:
+		c.network.Heal()
+		ids := make([]int, n)
+		for index := range ids {
+			ids[index] = (step + index) % n
+		}
+		c.network.Partition(ids[:n/2], ids[n/2:])
+	case 4:
+		for id := range down {
+			c.start(id)
+			delete(down, id)
+			break
+		}
+	}
+}
+
+func (c *testCluster) healAndRestart(down map[int]bool) {
+	c.network.Heal()
+	for id := range down {
+		c.start(id)
+		delete(down, id)
+	}
+}
+
 func waitUntil(timeout time.Duration, condition func() bool) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -525,34 +563,10 @@ func TestChaosKeepsEveryAcknowledgedAppendExactlyOnce(t *testing.T) {
 	step := 0
 	for time.Now().Before(deadline) {
 		step++
-		switch step % 6 {
-		case 0:
-			c.network.Heal()
-			c.network.Isolate(step%5, 5)
-		case 1:
-			c.network.Heal()
-		case 2:
-			id := (step / 2) % 5
-			if !down[id] && len(down) < 2 {
-				c.crash(id)
-				down[id] = true
-			}
-		case 3:
-			c.network.Heal()
-			c.network.Partition([]int{step % 5, (step + 1) % 5}, []int{(step + 2) % 5, (step + 3) % 5, (step + 4) % 5})
-		case 4:
-			for id := range down {
-				c.start(id)
-				delete(down, id)
-				break
-			}
-		}
+		c.disturb(step, down)
 		time.Sleep(time.Duration(80+step%5*30) * time.Millisecond)
 	}
-	c.network.Heal()
-	for id := range down {
-		c.start(id)
-	}
+	c.healAndRestart(down)
 	close(stop)
 	group.Wait()
 	c.leader()
