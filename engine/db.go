@@ -48,6 +48,8 @@ type Stats struct {
 	Compactions     int
 	FlushBytes      int64
 	CompactionBytes int64
+	Groups          int
+	GroupedWrites   int
 }
 
 type table struct {
@@ -85,6 +87,13 @@ type DB struct {
 
 	compactMu      sync.Mutex
 	compactionStep func()
+
+	queueMu       sync.Mutex
+	queueWake     *sync.Cond
+	queue         []*pendingWrite
+	groups        int
+	groupedWrites int
+	groupStep     func()
 
 	current       atomic.Pointer[view]
 	flusherDone   chan struct{}
@@ -183,6 +192,7 @@ func Open(dir string, options Options) (*DB, error) {
 		compactorDone: make(chan struct{}),
 	}
 	db.changed = sync.NewCond(&db.mu)
+	db.queueWake = sync.NewCond(&db.queueMu)
 	db.current.Store(&view{active: skiplist.New(), tables: tables})
 	go db.flushLoop()
 	go db.compactLoop()
@@ -190,6 +200,9 @@ func Open(dir string, options Options) (*DB, error) {
 }
 
 func (db *DB) Put(key, value []byte) error {
+	if db.options.Sync {
+		return db.commit([]Mutation{{Key: key, Value: value}})
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.makeRoom(); err != nil {
@@ -203,6 +216,9 @@ func (db *DB) Put(key, value []byte) error {
 }
 
 func (db *DB) Delete(key []byte) error {
+	if db.options.Sync {
+		return db.commit([]Mutation{{Key: key, Delete: true}})
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.makeRoom(); err != nil {
@@ -222,6 +238,9 @@ type Mutation struct {
 }
 
 func (db *DB) Write(mutations []Mutation) error {
+	if db.options.Sync && len(mutations) > 0 {
+		return db.commit(mutations)
+	}
 	return db.write(mutations, false)
 }
 
@@ -340,6 +359,9 @@ func (db *DB) Compact() error {
 }
 
 func (db *DB) Stats() Stats {
+	db.queueMu.Lock()
+	groups, groupedWrites := db.groups, db.groupedWrites
+	db.queueMu.Unlock()
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	return Stats{
@@ -349,6 +371,8 @@ func (db *DB) Stats() Stats {
 		Compactions:     db.compactions,
 		FlushBytes:      db.flushBytes,
 		CompactionBytes: db.compactionBytes,
+		Groups:          groups,
+		GroupedWrites:   groupedWrites,
 	}
 }
 
