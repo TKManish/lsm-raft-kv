@@ -23,13 +23,14 @@ type PersistentState struct {
 }
 
 type Storage struct {
-	log *wal.Log
+	log     *wal.Log
+	durable bool
 }
 
 func OpenStorage(path string, syncEveryWrite bool) (*Storage, PersistentState, error) {
 	state := PersistentState{VotedFor: -1, Log: []Entry{{}}}
 	var replayErr error
-	log, err := wal.Open(path, syncEveryWrite, func(record wal.Record) {
+	log, err := wal.Open(path, false, func(record wal.Record) {
 		if replayErr == nil {
 			replayErr = applyRecord(&state, record)
 		}
@@ -41,7 +42,7 @@ func OpenStorage(path string, syncEveryWrite bool) (*Storage, PersistentState, e
 		log.Close()
 		return nil, PersistentState{}, replayErr
 	}
-	return &Storage{log: log}, state, nil
+	return &Storage{log: log, durable: syncEveryWrite}, state, nil
 }
 
 func applyRecord(state *PersistentState, record wal.Record) error {
@@ -85,7 +86,7 @@ func (s *Storage) SaveState(term uint64, votedFor int) error {
 	if err := s.log.Append(wal.Record{Op: wal.OpPut, Key: []byte{stateKey}, Value: value}); err != nil {
 		return err
 	}
-	return s.log.Sync()
+	return s.Sync()
 }
 
 func (s *Storage) Truncate(from uint64) error {
@@ -113,6 +114,9 @@ func (s *Storage) AppendEntries(first uint64, entries []Entry) error {
 }
 
 func (s *Storage) Sync() error {
+	if !s.durable {
+		return nil
+	}
 	return s.log.Sync()
 }
 
