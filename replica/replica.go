@@ -171,6 +171,14 @@ func (r *Replica) Execute(command Command) (Result, error) {
 	}
 }
 
+const maxApplyBatch = 128
+
+type appliedItem struct {
+	index  uint64
+	term   uint64
+	result Result
+}
+
 func (r *Replica) applyLoop() {
 	defer r.finished.Done()
 	for {
@@ -178,54 +186,84 @@ func (r *Replica) applyLoop() {
 		case <-r.quit:
 			return
 		case message := <-r.applyIn:
-			if !r.handle(message) {
+			batch := []raft.ApplyMessage{message}
+		gather:
+			for len(batch) < maxApplyBatch {
+				select {
+				case next := <-r.applyIn:
+					batch = append(batch, next)
+				default:
+					break gather
+				}
+			}
+			if !r.applyBatch(batch) {
 				return
 			}
 		}
 	}
 }
 
-func (r *Replica) handle(message raft.ApplyMessage) bool {
+func (r *Replica) applyBatch(batch []raft.ApplyMessage) bool {
 	r.mu.Lock()
-	skip := message.Index <= r.applied
+	applied := r.applied
 	r.mu.Unlock()
-	if skip {
+
+	var done []appliedItem
+	for _, message := range batch {
+		if message.Index <= applied {
+			continue
+		}
+		var result Result
+		var changes []engine.Mutation
+		if !message.Noop {
+			command, err := decodeCommand(message.Command)
+			if err != nil {
+				r.fail(err)
+				return false
+			}
+			result, changes, err = r.plan(command)
+			if err != nil {
+				r.fail(err)
+				return false
+			}
+		}
+		index := make([]byte, 8)
+		binary.BigEndian.PutUint64(index, message.Index)
+		changes = append(changes, engine.Mutation{Key: appliedKey, Value: index})
+		if err := r.db.WriteUnsynced(changes); err != nil {
+			r.fail(err)
+			return false
+		}
+		applied = message.Index
+		done = append(done, appliedItem{index: message.Index, term: message.Term, result: result})
+	}
+	if len(done) == 0 {
 		return true
 	}
-
-	var result Result
-	var changes []engine.Mutation
-	if !message.Noop {
-		command, err := decodeCommand(message.Command)
-		if err != nil {
-			r.fail(err)
-			return false
-		}
-		result, changes, err = r.plan(command)
-		if err != nil {
-			r.fail(err)
-			return false
-		}
-	}
-	index := make([]byte, 8)
-	binary.BigEndian.PutUint64(index, message.Index)
-	changes = append(changes, engine.Mutation{Key: appliedKey, Value: index})
-	if err := r.db.Write(changes); err != nil {
+	if err := r.db.SyncLog(); err != nil {
 		r.fail(err)
 		return false
 	}
 
 	r.mu.Lock()
-	r.applied = message.Index
-	pending := r.waiters[message.Index]
-	delete(r.waiters, message.Index)
-	r.mu.Unlock()
-	if pending != nil {
-		if pending.term == message.Term {
-			pending.done <- outcome{result: result}
-		} else {
-			pending.done <- outcome{err: ErrNotLeader}
+	r.applied = applied
+	var replies []func()
+	for _, item := range done {
+		pending := r.waiters[item.index]
+		delete(r.waiters, item.index)
+		if pending == nil {
+			continue
 		}
+		item := item
+		if pending.term == item.term {
+			replies = append(replies, func() { pending.done <- outcome{result: item.result} })
+		} else {
+			replies = append(replies, func() { pending.done <- outcome{err: ErrNotLeader} })
+		}
+	}
+	r.mu.Unlock()
+	for _, reply := range replies {
+		reply()
 	}
 	return true
 }

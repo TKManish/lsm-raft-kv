@@ -93,3 +93,46 @@ func TestMixedBatchesAndSinglesMatchModelAcrossFlushesAndReopens(t *testing.T) {
 	}
 	db.Close()
 }
+
+func TestUnsyncedWritesSurviveRotationsAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	options := smallOptions(2 << 10)
+	options.Sync = true
+	db := openWith(t, dir, options)
+	model := map[string]string{}
+	for round := 0; round < 400; round++ {
+		var batch []Mutation
+		for item := 0; item < 5; item++ {
+			key := fmt.Sprintf("key-%03d", (round*5+item)%250)
+			value := fmt.Sprintf("round-%d-item-%d", round, item)
+			batch = append(batch, Mutation{Key: []byte(key), Value: []byte(value)})
+			model[key] = value
+		}
+		if err := db.WriteUnsynced(batch); err != nil {
+			t.Fatal(err)
+		}
+		if round%7 == 6 {
+			if err := db.SyncLog(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := db.SyncLog(); err != nil {
+		t.Fatal(err)
+	}
+	if db.Stats().Flushes < 3 {
+		t.Fatalf("only %d flushes, the test needs several log rotations", db.Stats().Flushes)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	again := openWith(t, dir, options)
+	defer again.Close()
+	for key, want := range model {
+		value, found := mustGet(t, again, []byte(key))
+		if !found || string(value) != want {
+			t.Fatalf("key %s got %q found=%v want %q", key, value, found, want)
+		}
+	}
+}

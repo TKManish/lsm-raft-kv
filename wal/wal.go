@@ -110,10 +110,18 @@ func (l *Log) Append(record Record) error {
 	if payloadPrefix+len(record.Key)+len(record.Value) > maxPayloadSize {
 		return ErrTooLarge
 	}
-	return l.write(encode(record))
+	return l.write(encode(record), l.syncEveryWrite)
 }
 
 func (l *Log) AppendBatch(records []Record) error {
+	return l.appendBatch(records, l.syncEveryWrite)
+}
+
+func (l *Log) AppendBatchUnsynced(records []Record) error {
+	return l.appendBatch(records, false)
+}
+
+func (l *Log) appendBatch(records []Record, sync bool) error {
 	if len(records) == 0 {
 		return nil
 	}
@@ -135,10 +143,10 @@ func (l *Log) AppendBatch(records []Record) error {
 		body = append(body, record.Key...)
 		body = append(body, record.Value...)
 	}
-	return l.write(encode(Record{Op: opBatch, Value: body}))
+	return l.write(encode(Record{Op: opBatch, Value: body}), sync)
 }
 
-func (l *Log) write(buffer []byte) error {
+func (l *Log) write(buffer []byte, sync bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
@@ -156,7 +164,7 @@ func (l *Log) write(buffer []byte) error {
 	}
 	l.size += int64(len(buffer))
 
-	if l.syncEveryWrite {
+	if sync {
 		if err := l.file.Sync(); err != nil {
 			l.broken = err
 			return err

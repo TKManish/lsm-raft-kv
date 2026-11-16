@@ -222,6 +222,26 @@ type Mutation struct {
 }
 
 func (db *DB) Write(mutations []Mutation) error {
+	return db.write(mutations, false)
+}
+
+func (db *DB) WriteUnsynced(mutations []Mutation) error {
+	return db.write(mutations, true)
+}
+
+func (db *DB) SyncLog() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return ErrClosed
+	}
+	if !db.options.Sync {
+		return nil
+	}
+	return db.activeLog.Sync()
+}
+
+func (db *DB) write(mutations []Mutation, deferSync bool) error {
 	if len(mutations) == 0 {
 		return nil
 	}
@@ -238,7 +258,12 @@ func (db *DB) Write(mutations []Mutation) error {
 	if err := db.makeRoom(); err != nil {
 		return err
 	}
-	if err := db.activeLog.AppendBatch(records); err != nil {
+	if deferSync {
+		err := db.activeLog.AppendBatchUnsynced(records)
+		if err != nil {
+			return err
+		}
+	} else if err := db.activeLog.AppendBatch(records); err != nil {
 		return err
 	}
 	active := db.current.Load().active
@@ -389,6 +414,12 @@ func (db *DB) rotate(snapshot *view) error {
 	log, err := wal.Open(logPath(db.dir, number), db.options.Sync, func(wal.Record) {})
 	if err != nil {
 		return err
+	}
+	if db.options.Sync {
+		if err := db.activeLog.Sync(); err != nil {
+			log.Close()
+			return err
+		}
 	}
 	db.nextNumber++
 	db.frozenLog = db.activeLog
