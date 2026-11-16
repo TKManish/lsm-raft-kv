@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -24,7 +25,22 @@ func main() {
 	httpList := flag.String("http", "", "comma separated http addresses of every node in the group")
 	dir := flag.String("dir", "", "directory for this node's data")
 	durable := flag.Bool("sync", true, "fsync every write")
+	syncRaft := flag.Bool("sync-raft", true, "fsync the raft log (overrides -sync)")
+	syncEngine := flag.Bool("sync-engine", true, "fsync the storage engine log (overrides -sync)")
+	profile := flag.String("pprof", "", "serve profiling data on this address")
 	flag.Parse()
+	if *profile != "" {
+		go http.ListenAndServe(*profile, nil)
+	}
+	raftSync, engineSync := *durable, *durable
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "sync-raft" {
+			raftSync = *syncRaft
+		}
+		if f.Name == "sync-engine" {
+			engineSync = *syncEngine
+		}
+	})
 
 	raftAddresses := strings.Split(*raftList, ",")
 	httpAddresses := strings.Split(*httpList, ",")
@@ -35,8 +51,8 @@ func main() {
 
 	transport := raft.NewTCPTransport(*id, raftAddresses, 300*time.Millisecond)
 	node, err := replica.Open(*id, len(raftAddresses), *dir, transport, raft.DefaultConfig(), replica.Options{
-		Engine:   engine.Options{Sync: *durable},
-		SyncRaft: *durable,
+		Engine:   engine.Options{Sync: engineSync},
+		SyncRaft: raftSync,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "open:", err)
