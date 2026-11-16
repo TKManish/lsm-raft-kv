@@ -19,10 +19,16 @@ type Client struct {
 	http *http.Client
 }
 
+var sharedTransport = &http.Transport{
+	MaxIdleConns:        1024,
+	MaxIdleConnsPerHost: 512,
+	IdleConnTimeout:     30 * time.Second,
+}
+
 func NewClient(baseURL string, timeout time.Duration) *Client {
 	return &Client{
 		base: strings.TrimRight(baseURL, "/"),
-		http: &http.Client{Timeout: timeout},
+		http: &http.Client{Timeout: timeout, Transport: sharedTransport},
 	}
 }
 
