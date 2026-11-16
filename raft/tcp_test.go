@@ -52,7 +52,7 @@ func newTCPCluster(t *testing.T, size int) *tcpCluster {
 
 func (c *tcpCluster) launch(id int, listener net.Listener) {
 	c.t.Helper()
-	storage, state, err := OpenStorage(filepath.Join(c.dir, fmt.Sprintf("node-%d.wal", id)), false)
+	storage, state, err := OpenStorage(filepath.Join(c.dir, fmt.Sprintf("node-%d.wal", id)), testSync())
 	if err != nil {
 		c.t.Fatal(err)
 	}

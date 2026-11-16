@@ -23,8 +23,9 @@ type PersistentState struct {
 }
 
 type Storage struct {
-	log     *wal.Log
-	durable bool
+	log        *wal.Log
+	durable    bool
+	beforeSync func()
 }
 
 func OpenStorage(path string, syncEveryWrite bool) (*Storage, PersistentState, error) {
@@ -113,9 +114,16 @@ func (s *Storage) AppendEntries(first uint64, entries []Entry) error {
 	return nil
 }
 
+func (s *Storage) Durable() bool {
+	return s.durable
+}
+
 func (s *Storage) Sync() error {
 	if !s.durable {
 		return nil
+	}
+	if s.beforeSync != nil {
+		s.beforeSync()
 	}
 	return s.log.Sync()
 }

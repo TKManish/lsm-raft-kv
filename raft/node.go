@@ -26,6 +26,8 @@ type Node struct {
 	nextIndex   []uint64
 	matchIndex  []uint64
 	inflight    []bool
+	syncedIndex uint64
+	syncKick    chan struct{}
 	votes       int
 	deadline    time.Time
 	random      *rand.Rand
@@ -54,16 +56,19 @@ func NewNode(id, size int, storage *Storage, state PersistentState, transport Tr
 		inflight:   make([]bool, size),
 		random:     rand.New(rand.NewSource(config.Seed + int64(id)*7919)),
 		stopped:    make(chan struct{}),
+		syncKick:   make(chan struct{}, 1),
 	}
+	node.syncedIndex = uint64(len(state.Log) - 1)
 	node.applyReady = sync.NewCond(&node.mu)
 	node.resetDeadline()
 	return node
 }
 
 func (n *Node) Start() {
-	n.background.Add(2)
+	n.background.Add(3)
 	go n.tickLoop()
 	go n.applyLoop()
+	go n.syncLoop()
 }
 
 func (n *Node) Stop() {
@@ -158,14 +163,60 @@ func (n *Node) appendLocal(entry Entry) uint64 {
 		n.fail(err)
 		return 0
 	}
-	if err := n.storage.Sync(); err != nil {
-		n.fail(err)
-		return 0
-	}
 	n.log = append(n.log, entry)
-	n.matchIndex[n.id] = index
-	n.advanceCommit()
+	if !n.storage.Durable() {
+		n.syncedIndex = index
+		n.matchIndex[n.id] = index
+		n.advanceCommit()
+		return index
+	}
+	select {
+	case n.syncKick <- struct{}{}:
+	default:
+	}
 	return index
+}
+
+func (n *Node) syncLoop() {
+	defer n.background.Done()
+	for {
+		select {
+		case <-n.stopped:
+			return
+		case <-n.syncKick:
+		}
+		n.mu.Lock()
+		if n.dead {
+			n.mu.Unlock()
+			return
+		}
+		term := n.term
+		target := n.lastIndex()
+		leading := n.role == Leader
+		n.mu.Unlock()
+		if !leading {
+			continue
+		}
+
+		err := n.storage.Sync()
+
+		n.mu.Lock()
+		if err != nil {
+			n.fail(err)
+			n.mu.Unlock()
+			return
+		}
+		if !n.dead && n.role == Leader && n.term == term {
+			if target > n.syncedIndex {
+				n.syncedIndex = target
+			}
+			if target > n.matchIndex[n.id] {
+				n.matchIndex[n.id] = target
+			}
+			n.advanceCommit()
+		}
+		n.mu.Unlock()
+	}
 }
 
 func (n *Node) adoptTerm(term uint64) {
@@ -257,7 +308,7 @@ func (n *Node) becomeLeader() {
 		n.nextIndex[peer] = n.lastIndex() + 1
 		n.matchIndex[peer] = 0
 	}
-	n.matchIndex[n.id] = n.lastIndex()
+	n.matchIndex[n.id] = n.syncedIndex
 	n.appendLocal(Entry{Term: n.term, Noop: true})
 	if n.dead {
 		return
@@ -479,6 +530,14 @@ func (n *Node) HandleAppend(args AppendArgs) (AppendReply, error) {
 		break
 	}
 
+	if matched := args.PrevLogIndex + uint64(len(args.Entries)); matched > n.syncedIndex {
+		if err := n.storage.Sync(); err != nil {
+			n.fail(err)
+			return AppendReply{}, ErrStopped
+		}
+		n.syncedIndex = n.lastIndex()
+	}
+
 	if args.LeaderCommit > n.commitIndex {
 		limit := args.PrevLogIndex + uint64(len(args.Entries))
 		if args.LeaderCommit < limit {
@@ -508,5 +567,6 @@ func (n *Node) replaceFrom(index uint64, entries []Entry) bool {
 		return false
 	}
 	n.log = append(n.log[:index], entries...)
+	n.syncedIndex = n.lastIndex()
 	return true
 }

@@ -3,6 +3,7 @@ package replica
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -75,6 +76,7 @@ func (c *testCluster) start(id int) {
 	options := Options{
 		Engine:          engine.Options{MemtableSize: 32 << 10, CompactionTrigger: 4},
 		ProposalTimeout: c.timeout,
+		SyncRaft:        os.Getenv("RAFT_TEST_SYNC") == "1",
 	}
 	replica, err := Open(id, c.size, filepath.Join(c.dir, fmt.Sprintf("replica-%d", id)), c.network.Transport(id), c.config, options)
 	if err != nil {
