@@ -62,7 +62,18 @@ A client call waits on the log index it was given. If a different command is com
 
 ## 5. Reads
 
-Reads are commands in the log, so a read is ordered with the writes and is linearizable. The price is that reads cost a replicated, fsynced entry each. ReadIndex (the leader confirms its leadership with a heartbeat round and serves the read locally) or leases would remove that and are the first thing to add; they are not built.
+Reads use ReadIndex and do not touch the log. A `Get` on the leader goes through these steps (`Node.ReadIndex`, then `Replica.read`):
+
+1. The leader refuses unless it has committed an entry of its own term (the no-op it appends on election). Before that, its commit index can be behind what the previous leader already committed.
+2. It gives the read a sequence number and makes sure every follower receives an AppendEntries that was built after that number was taken. A reply from a follower, even a "log does not match" reply, proves the follower still accepted this leader in this term. Replies to requests built before the read do not count.
+3. Once a majority (the leader counts itself) has answered, the leader takes its commit index as the read index.
+4. The replica waits until its state machine has applied up to the read index, then reads its own engine.
+
+If the node hears about a higher term while a read is waiting, the read fails with "not leader" and the client retries elsewhere. A leader that is cut off from the majority never gets its confirmations, so its reads time out instead of returning stale data (`TestLeaderCutOffFromTheMajorityCannotConfirmARead`, `TestIsolatedLeaderDoesNotServeAStaleRead`, `TestReadPendingOnADeposedLeaderFailsInsteadOfAnswering`). Reads that arrive while a heartbeat round is in flight share the next round, so many concurrent reads cost a few heartbeats, not one fsync each (`TestReadsDoNotAddEntriesToTheLog`).
+
+Leader leases are not used: they need bounded clock drift, and ReadIndex does not. A read still costs one network round trip to a majority. Reads are no longer recorded in the per-client table, because repeating a read is harmless.
+
+Not covered by a test of its own: the rule in step 1 (the term's first commit) and the rule that replies to older requests do not count. The linearizability tests under partitions and crashes now run their reads through this path, but I have not built a test that fails when either rule is removed.
 
 ## 6. Sharding
 
@@ -110,4 +121,4 @@ These changed the code and are worth being able to explain.
 
 The ordering of fsyncs follows the rules above, and tests block an fsync to check that a leader does not commit ahead of its own disk. But there is no test that cuts power, and a process kill does not drop the page cache, so durability across power loss is a design argument here, not a measured fact.
 
-Not done, in the order I would do them: ReadIndex reads, snapshots and Raft log compaction, wiring sharding into the server, membership changes, pre-vote, garbage collection of client records, and a block cache for the engine.
+Not done, in the order I would do them: snapshots and Raft log compaction, wiring sharding into the server, membership changes, pre-vote, garbage collection of client records, and a block cache for the engine.

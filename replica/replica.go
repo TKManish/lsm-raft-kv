@@ -2,6 +2,7 @@ package replica
 
 import (
 	"encoding/binary"
+	"errors"
 	"path/filepath"
 	"sync"
 	"time"
@@ -31,6 +32,11 @@ type waiter struct {
 	done chan outcome
 }
 
+type readWaiter struct {
+	index uint64
+	done  chan struct{}
+}
+
 type Replica struct {
 	id      int
 	node    *raft.Node
@@ -42,6 +48,7 @@ type Replica struct {
 
 	mu      sync.Mutex
 	waiters map[uint64]*waiter
+	readers []readWaiter
 	closed  bool
 	failure error
 
@@ -134,6 +141,9 @@ func (r *Replica) Execute(command Command) (Result, error) {
 	if !validKey(command.Key) {
 		return Result{}, ErrBadKey
 	}
+	if command.Kind == KindGet {
+		return r.read(command.Key)
+	}
 	encoded := command.encode()
 	pending := &waiter{done: make(chan outcome, 1)}
 
@@ -168,6 +178,73 @@ func (r *Replica) Execute(command Command) (Result, error) {
 		return Result{}, ErrTimeout
 	case <-r.quit:
 		return Result{}, ErrClosed
+	}
+}
+
+func (r *Replica) read(key []byte) (Result, error) {
+	r.mu.Lock()
+	if r.closed || r.failure != nil {
+		r.mu.Unlock()
+		return Result{}, ErrClosed
+	}
+	r.mu.Unlock()
+
+	index, err := r.node.ReadIndex(r.timeout)
+	switch {
+	case err == nil:
+	case errors.Is(err, raft.ErrNotLeader):
+		return Result{}, ErrNotLeader
+	case errors.Is(err, raft.ErrReadTimeout):
+		return Result{}, ErrTimeout
+	default:
+		return Result{}, ErrClosed
+	}
+	if err := r.waitApplied(index); err != nil {
+		return Result{}, err
+	}
+	value, found, err := r.db.Get(key)
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{Value: append([]byte(nil), value...), Found: found}, nil
+}
+
+func (r *Replica) waitApplied(index uint64) error {
+	r.mu.Lock()
+	if r.applied >= index {
+		r.mu.Unlock()
+		return nil
+	}
+	waiting := readWaiter{index: index, done: make(chan struct{})}
+	r.readers = append(r.readers, waiting)
+	r.mu.Unlock()
+
+	timer := time.NewTimer(r.timeout)
+	defer timer.Stop()
+	select {
+	case <-waiting.done:
+		return nil
+	case <-timer.C:
+	case <-r.quit:
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for position, other := range r.readers {
+		if other.done == waiting.done {
+			r.readers = append(r.readers[:position], r.readers[position+1:]...)
+			break
+		}
+	}
+	select {
+	case <-waiting.done:
+		return nil
+	default:
+	}
+	select {
+	case <-r.quit:
+		return ErrClosed
+	default:
+		return ErrTimeout
 	}
 }
 
@@ -247,6 +324,15 @@ func (r *Replica) applyBatch(batch []raft.ApplyMessage) bool {
 
 	r.mu.Lock()
 	r.applied = applied
+	remaining := r.readers[:0]
+	for _, waiting := range r.readers {
+		if waiting.index <= applied {
+			close(waiting.done)
+		} else {
+			remaining = append(remaining, waiting)
+		}
+	}
+	r.readers = remaining
 	var replies []func()
 	for _, item := range done {
 		pending := r.waiters[item.index]

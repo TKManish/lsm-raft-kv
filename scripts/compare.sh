@@ -39,7 +39,7 @@ measure() {
     "$binary" -id "$id" -raft "$RAFT" -http "$HTTP" -dir "$BENCH_DIR/node$id" -sync="$SYNC" >"$BENCH_DIR/node$id.log" 2>&1 &
     PIDS="$PIDS $!"
   done
-  line=$("$BENCH_DIR/bin/kvbench" -clients "$CLIENTS" -duration "$DURATION" -repeat 1 -writes 1.0 | head -1)
+  line=$("$BENCH_DIR/bin/kvbench" -clients "$CLIENTS" -duration "$DURATION" -repeat 1 -writes "${WRITES:-1.0}" | head -1)
   stop_cluster
   ops=$(echo "$line" | sed -E 's/.*median ([0-9]+) ops\/s.*/\1/')
   terms=$(echo "$line" | sed -E 's/.*leader term ([0-9]+ -> [0-9]+).*/\1/')

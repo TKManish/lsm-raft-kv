@@ -1,10 +1,27 @@
 package raft
 
 import (
+	"errors"
 	"math/rand"
 	"sync"
 	"time"
 )
+
+var (
+	ErrNotLeader   = errors.New("raft: not the leader")
+	ErrReadTimeout = errors.New("raft: leadership could not be confirmed in time")
+)
+
+type readRequest struct {
+	seq  uint64
+	term uint64
+	done chan readResult
+}
+
+type readResult struct {
+	index uint64
+	err   error
+}
 
 type Node struct {
 	id        int
@@ -27,6 +44,10 @@ type Node struct {
 	matchIndex  []uint64
 	inflight    []bool
 	syncedIndex uint64
+	termStart   uint64
+	readSeq     uint64
+	ackSeq      []uint64
+	reads       []*readRequest
 	syncKick    chan struct{}
 	votes       int
 	deadline    time.Time
@@ -54,6 +75,7 @@ func NewNode(id, size int, storage *Storage, state PersistentState, transport Tr
 		nextIndex:  make([]uint64, size),
 		matchIndex: make([]uint64, size),
 		inflight:   make([]bool, size),
+		ackSeq:     make([]uint64, size),
 		random:     rand.New(rand.NewSource(config.Seed + int64(id)*7919)),
 		stopped:    make(chan struct{}),
 		syncKick:   make(chan struct{}, 1),
@@ -120,6 +142,87 @@ func (n *Node) Propose(command []byte) (uint64, uint64, bool) {
 	}
 	n.broadcast()
 	return index, n.term, true
+}
+
+func (n *Node) ReadIndex(timeout time.Duration) (uint64, error) {
+	n.mu.Lock()
+	if n.dead {
+		n.mu.Unlock()
+		return 0, ErrStopped
+	}
+	if n.role != Leader {
+		n.mu.Unlock()
+		return 0, ErrNotLeader
+	}
+	n.readSeq++
+	request := &readRequest{seq: n.readSeq, term: n.term, done: make(chan readResult, 1)}
+	n.reads = append(n.reads, request)
+	n.resolveReads()
+	n.broadcast()
+	n.mu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case result := <-request.done:
+		return result.index, result.err
+	case <-n.stopped:
+		return 0, ErrStopped
+	case <-timer.C:
+		n.mu.Lock()
+		for position, pending := range n.reads {
+			if pending == request {
+				n.reads = append(n.reads[:position], n.reads[position+1:]...)
+				break
+			}
+		}
+		n.mu.Unlock()
+		select {
+		case result := <-request.done:
+			return result.index, result.err
+		default:
+			return 0, ErrReadTimeout
+		}
+	}
+}
+
+func (n *Node) resolveReads() {
+	if len(n.reads) == 0 {
+		return
+	}
+	if n.role != Leader {
+		n.failReads(ErrNotLeader)
+		return
+	}
+	if n.commitIndex < n.termStart {
+		return
+	}
+	kept := n.reads[:0]
+	for _, request := range n.reads {
+		if request.term != n.term {
+			request.done <- readResult{err: ErrNotLeader}
+			continue
+		}
+		acks := 1
+		for peer := 0; peer < n.size; peer++ {
+			if peer != n.id && n.ackSeq[peer] >= request.seq {
+				acks++
+			}
+		}
+		if acks > n.size/2 {
+			request.done <- readResult{index: n.commitIndex}
+			continue
+		}
+		kept = append(kept, request)
+	}
+	n.reads = kept
+}
+
+func (n *Node) failReads(err error) {
+	for _, request := range n.reads {
+		request.done <- readResult{err: err}
+	}
+	n.reads = nil
 }
 
 func (n *Node) lastIndex() uint64 {
@@ -224,6 +327,7 @@ func (n *Node) adoptTerm(term uint64) {
 	n.votedFor = -1
 	n.role = Follower
 	n.leader = -1
+	n.failReads(ErrNotLeader)
 	n.saveState()
 }
 
@@ -307,9 +411,10 @@ func (n *Node) becomeLeader() {
 	for peer := 0; peer < n.size; peer++ {
 		n.nextIndex[peer] = n.lastIndex() + 1
 		n.matchIndex[peer] = 0
+		n.ackSeq[peer] = 0
 	}
 	n.matchIndex[n.id] = n.syncedIndex
-	n.appendLocal(Entry{Term: n.term, Noop: true})
+	n.termStart = n.appendLocal(Entry{Term: n.term, Noop: true})
 	if n.dead {
 		return
 	}
@@ -359,6 +464,7 @@ func (n *Node) replicate(peer int) {
 			return
 		}
 		args := n.buildAppend(peer)
+		sentSeq := n.readSeq
 		n.mu.Unlock()
 
 		reply, err := n.transport.AppendEntries(peer, args)
@@ -375,6 +481,10 @@ func (n *Node) replicate(peer int) {
 			n.mu.Unlock()
 			return
 		}
+		if sentSeq > n.ackSeq[peer] {
+			n.ackSeq[peer] = sentSeq
+			n.resolveReads()
+		}
 		if reply.Success {
 			matched := args.PrevLogIndex + uint64(len(args.Entries))
 			if matched > n.matchIndex[peer] {
@@ -382,7 +492,7 @@ func (n *Node) replicate(peer int) {
 			}
 			n.nextIndex[peer] = n.matchIndex[peer] + 1
 			n.advanceCommit()
-			if n.nextIndex[peer] > n.lastIndex() {
+			if n.nextIndex[peer] > n.lastIndex() && !n.readWaitingOn(peer) {
 				n.inflight[peer] = false
 				n.mu.Unlock()
 				return
@@ -392,6 +502,10 @@ func (n *Node) replicate(peer int) {
 		}
 		n.mu.Unlock()
 	}
+}
+
+func (n *Node) readWaitingOn(peer int) bool {
+	return len(n.reads) > 0 && n.reads[len(n.reads)-1].seq > n.ackSeq[peer]
 }
 
 func (n *Node) backOff(args AppendArgs, reply AppendReply) uint64 {
@@ -430,6 +544,7 @@ func (n *Node) advanceCommit() {
 		if copies > n.size/2 {
 			n.commitIndex = index
 			n.applyReady.Broadcast()
+			n.resolveReads()
 			return
 		}
 	}

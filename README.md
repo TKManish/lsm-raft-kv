@@ -84,6 +84,7 @@ About 170 test functions, roughly 6,900 lines of tests next to 4,900 lines of co
 | Raft safety rules | Unit tests for voting and log matching, including the "only count replicas for entries of the current term" rule from the Raft paper's Figure 8 (`TestLeaderDoesNotCommitEarlierTermEntriesByCounting`); cluster tests with partitions, dropped and delayed messages, leader crashes and whole-cluster restarts, and randomised failures (`TestRandomFailuresNeverBreakAgreement`) |
 | Raft state survives a crash at any byte | `TestStorageSurvivesCutAtEveryByte` |
 | A leader never counts its own copy before it is on disk | A test blocks the leader's fsync and checks that nothing commits (`TestLeaderCommitsOnlyAfterItsOwnLogIsDurable`); a follower syncs entries it already holds before acknowledging them (`TestFollowerSyncsEntriesItAlreadyHasBeforeAcknowledging`) |
+| Reads are linearizable without writing to the log | The leader confirms a majority before it answers: a leader cut off from the majority cannot serve a read, a deposed leader's pending read fails, and 200 reads add no log entries (`TestLeaderCutOffFromTheMajorityCannotConfirmARead`, `TestReadPendingOnADeposedLeaderFailsInsteadOfAnswering`, `TestIsolatedLeaderDoesNotServeAStaleRead`, `TestReadsDoNotAddEntriesToTheLog`) |
 | Commands run exactly once, even when replies are lost or leaders change | `TestAppendRunsOnceWhenTheReplyIsLost`, `TestLeaderCrashDuringAppendsLosesNothingAndDuplicatesNothing`, `TestChaosKeepsEveryAcknowledgedAppendExactlyOnce` |
 | The cluster is linearizable under chaos | Histories recorded under partitions and crashes are fed to the checker (`TestHistoryUnderPartitionsAndCrashesIsLinearizable`, `TestShardedHistoryUnderChaosInEveryGroupIsLinearizable`) |
 | The checker itself can fail | It is checked against a brute-force search on random histories, and deliberately broken stores must be rejected: stale reads from a lagging replica (`TestCheckerFlagsStaleReadsFromALaggingReplica`) and duplicate execution when retries are not recognised (`TestCheckerFlagsDuplicateExecutionWhenRetriesAreNotRecognised`) |
@@ -130,7 +131,7 @@ Reproduce: `bash scripts/bench.sh` (cluster, with fsync on and off), `bash scrip
 
 ## Limitations
 
-- **Reads go through the Raft log.** This keeps them linearizable without extra machinery, but a read costs as much as a write and grows the log. ReadIndex or leader leases are not implemented.
+- **Reads are served by the leader only.** They use ReadIndex (a heartbeat round to a majority, no log entry), so a read costs one round trip. Followers do not serve reads, and leader leases are not implemented.
 - **No snapshots or log compaction.** The Raft log only grows, and a node that rejoins replays it from the start.
 - **No membership changes**, and no live resharding: the ring can be changed in the library, but data does not move.
 - **One Raft group per `lsmkv` process.** `Router` and `ring` shard keys across several groups and are tested together, but the server binary and `kvctl` run a single group. There are no cross-shard operations.
