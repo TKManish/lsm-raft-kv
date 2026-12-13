@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/TKManish/lsm-raft-kv/httpapi"
-	"github.com/TKManish/lsm-raft-kv/replica"
+	"github.com/TKManish/lsm-raft-kv/ring"
 )
 
 type sample struct {
@@ -24,6 +24,7 @@ type sample struct {
 
 type setup struct {
 	addresses  []string
+	shards     int
 	clients    int
 	keys       int
 	value      []byte
@@ -46,10 +47,12 @@ func main() {
 	keys := flag.Int("keys", 10000, "size of the key space")
 	valueSize := flag.Int("value-size", 100, "bytes per value")
 	writeRatio := flag.Float64("writes", 1.0, "fraction of operations that are writes")
+	shards := flag.Int("shards", 1, "number of shards the cluster was started with")
 	flag.Parse()
 
 	config := setup{
 		addresses:  strings.Split(*nodes, ","),
+		shards:     *shards,
 		clients:    *clients,
 		keys:       *keys,
 		value:      make([]byte, *valueSize),
@@ -58,11 +61,11 @@ func main() {
 	for index := range config.value {
 		config.value[index] = byte('a' + index%26)
 	}
-	if !waitForLeader(config.addresses) {
+	if !waitForLeader(config.addresses, config.shards) {
 		fmt.Fprintln(os.Stderr, "no leader found")
 		os.Exit(1)
 	}
-	termBefore := highestTerm(config.addresses)
+	termBefore := totalTerm(config.addresses, config.shards)
 
 	var outcomes []outcome
 	for run := 0; run < *repeat; run++ {
@@ -72,7 +75,7 @@ func main() {
 		}
 		outcomes = append(outcomes, runOnce(config, wait, *duration))
 	}
-	termAfter := highestTerm(config.addresses)
+	termAfter := totalTerm(config.addresses, config.shards)
 
 	sorted := append([]outcome(nil), outcomes...)
 	sort.Slice(sorted, func(a, b int) bool { return sorted[a].opsPerSecond < sorted[b].opsPerSecond })
@@ -102,13 +105,13 @@ func runOnce(config setup, warmup, duration time.Duration) outcome {
 		group.Add(1)
 		go func(worker int) {
 			defer group.Done()
-			var servers []replica.Server
-			for _, address := range config.addresses {
-				servers = append(servers, httpapi.NewClient(address, 5*time.Second))
-			}
 			var identity [8]byte
 			rand.Read(identity[:])
-			clerk := replica.NewClerk(servers, binary.BigEndian.Uint64(identity[:]), 30*time.Second)
+			clerk, err := httpapi.NewRouter(config.addresses, config.shards, binary.BigEndian.Uint64(identity[:]), 5*time.Second, 30*time.Second)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "router:", err)
+				os.Exit(1)
+			}
 			random := mathrand.New(mathrand.NewSource(int64(worker) + time.Now().UnixNano()))
 			for time.Now().Before(stopAt) {
 				key := []byte(fmt.Sprintf("key-%06d", random.Intn(config.keys)))
@@ -161,27 +164,40 @@ func report(label string, latencies []time.Duration) {
 		pick(0.99).Round(10*time.Microsecond), latencies[len(latencies)-1].Round(10*time.Microsecond))
 }
 
-func waitForLeader(addresses []string) bool {
+func waitForLeader(addresses []string, shards int) bool {
 	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		for _, address := range addresses {
-			status, err := httpapi.NewClient(address, time.Second).Status()
-			if err == nil && status.Role == "leader" {
-				return true
+	for _, name := range ring.ShardNames(shards) {
+		found := false
+		for !found && time.Now().Before(deadline) {
+			for _, address := range addresses {
+				status, err := httpapi.NewClient(address, time.Second).StatusOf(name)
+				if err == nil && status.Role == "leader" {
+					found = true
+					break
+				}
+			}
+			if !found {
+				time.Sleep(100 * time.Millisecond)
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return false
-}
-
-func highestTerm(addresses []string) uint64 {
-	var highest uint64
-	for _, address := range addresses {
-		status, err := httpapi.NewClient(address, time.Second).Status()
-		if err == nil && status.Term > highest {
-			highest = status.Term
+		if !found {
+			return false
 		}
 	}
-	return highest
+	return true
+}
+
+func totalTerm(addresses []string, shards int) uint64 {
+	var total uint64
+	for _, name := range ring.ShardNames(shards) {
+		var highest uint64
+		for _, address := range addresses {
+			status, err := httpapi.NewClient(address, time.Second).StatusOf(name)
+			if err == nil && status.Term > highest {
+				highest = status.Term
+			}
+		}
+		total += highest
+	}
+	return total
 }

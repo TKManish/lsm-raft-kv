@@ -77,7 +77,13 @@ Not covered by a test of its own: the rule in step 1 (the term's first commit) a
 
 ## 6. Sharding
 
-`ring` is an immutable consistent-hash ring with virtual nodes (FNV-1a with a finalizer to spread keys evenly). `Router` maps a key to a shard; each shard is its own Raft group, and the router sends the command to the group that owns the key through that group's `Clerk`. Tests check that adding a shard only moves keys to the new shard, removing a shard only moves its own keys, plain `hash % n` moves almost everything, and that losing a whole group leaves the other groups serving. The `lsmkv` binary runs a single group; wiring a multi-group server and moving data between groups are not done.
+`ring` is an immutable consistent-hash ring with virtual nodes (FNV-1a with a finalizer to spread keys evenly). `Router` maps a key to a shard; each shard is its own Raft group, and the router sends the command to the group that owns the key through that group's `Clerk`. Tests check that adding a shard only moves keys to the new shard, removing a shard only moves its own keys, plain `hash % n` moves almost everything, and that losing a whole group leaves the other groups serving. 
+
+In the server, `lsmkv -shards N` starts N replicas per node, one per shard name (`shard-0` to `shard-N-1`, built by `ring.Standard(N)`). Each shard has its own Raft log, engine and data directory (`<dir>/shard-K`). All shards of a node share one Raft TCP port: the RPC service name is the shard name, so a message for `shard-2` reaches that shard's Raft node and no other (`TestOneListenerKeepsGroupsApart`). They also share one HTTP port: the handler hashes the key, finds the owning shard and runs the command on the local replica of that shard. A node that is not the leader of that shard answers 503 with the leader address of that shard.
+
+The client side builds the same ring and keeps one `Clerk` per shard, so each shard has its own leader hint. This matters because the leaders of different shards sit on different nodes, and one shared hint would bounce between them. Every request carries the shard the client chose in `X-Shard`. If the server's ring disagrees (different `-shards`), it answers 421 and the client stops with `ErrWrongShard` instead of retrying, so a misconfigured client cannot put keys on the wrong shard (`TestClientWithADifferentShardCountIsRefusedInsteadOfMisplacingKeys`). `/status?shard=NAME` reports one shard; without the parameter it reports `shard-0`.
+
+Not done: changing the number of shards of a running cluster (data would have to move between groups), and operations that span shards. The effect of more shards on throughput on one machine with one disk is inconclusive: `scripts/shards.sh` showed three shards ahead in one session and behind in another, because the disk's fsync speed changed between runs.
 
 ## 7. How correctness is checked
 
@@ -121,4 +127,4 @@ These changed the code and are worth being able to explain.
 
 The ordering of fsyncs follows the rules above, and tests block an fsync to check that a leader does not commit ahead of its own disk. But there is no test that cuts power, and a process kill does not drop the page cache, so durability across power loss is a design argument here, not a measured fact.
 
-Not done, in the order I would do them: snapshots and Raft log compaction, wiring sharding into the server, membership changes, pre-vote, garbage collection of client records, and a block cache for the engine.
+Not done, in the order I would do them: snapshots and Raft log compaction, moving data when the number of shards changes, membership changes, pre-vote, garbage collection of client records, and a block cache for the engine.

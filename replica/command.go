@@ -6,11 +6,12 @@ import (
 )
 
 var (
-	ErrNotLeader = errors.New("replica: not the leader or leadership changed")
-	ErrTimeout   = errors.New("replica: no answer in time, the command may or may not have run")
-	ErrClosed    = errors.New("replica: closed")
-	ErrBadKey    = errors.New("replica: key must not be empty or start with a zero byte")
-	ErrCorrupt   = errors.New("replica: corrupt command")
+	ErrNotLeader  = errors.New("replica: not the leader or leadership changed")
+	ErrTimeout    = errors.New("replica: no answer in time, the command may or may not have run")
+	ErrClosed     = errors.New("replica: closed")
+	ErrWrongShard = errors.New("replica: the key belongs to a different shard than the client assumed")
+	ErrBadKey     = errors.New("replica: key must not be empty or start with a zero byte")
+	ErrCorrupt    = errors.New("replica: corrupt command")
 )
 
 type Kind byte

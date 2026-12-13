@@ -10,11 +10,13 @@ import (
 	"strconv"
 
 	"github.com/TKManish/lsm-raft-kv/replica"
+	"github.com/TKManish/lsm-raft-kv/ring"
 )
 
 const maxBodySize = 1 << 20
 
 type Status struct {
+	Shard         string `json:"shard"`
 	ID            int    `json:"id"`
 	Role          string `json:"role"`
 	Term          uint64 `json:"term"`
@@ -26,12 +28,14 @@ type Status struct {
 }
 
 type handler struct {
-	replica   *replica.Replica
+	shards    *ring.Ring
+	replicas  map[string]*replica.Replica
+	first     string
 	addresses []string
 }
 
-func NewHandler(r *replica.Replica, nodeAddresses []string) http.Handler {
-	h := &handler{replica: r, addresses: nodeAddresses}
+func NewHandler(shards *ring.Ring, replicas map[string]*replica.Replica, nodeAddresses []string) http.Handler {
+	h := &handler{shards: shards, replicas: replicas, first: shards.Shards()[0], addresses: nodeAddresses}
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /kv/{key}", h.put)
 	mux.HandleFunc("GET /kv/{key}", h.get)
@@ -39,6 +43,14 @@ func NewHandler(r *replica.Replica, nodeAddresses []string) http.Handler {
 	mux.HandleFunc("POST /append/{key}", h.appendTo)
 	mux.HandleFunc("GET /status", h.status)
 	return mux
+}
+
+func (h *handler) route(key string) (string, *replica.Replica) {
+	name, ok := h.shards.Locate([]byte(key))
+	if !ok {
+		return "", nil
+	}
+	return name, h.replicas[name]
 }
 
 func (h *handler) leaderAddress(id int) string {
@@ -70,7 +82,16 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request, kind replica.Kind,
 		value = body
 	}
 	client, sequence := identity(r)
-	result, err := h.replica.Execute(replica.Command{
+	name, owner := h.route(r.PathValue("key"))
+	if owner == nil {
+		http.Error(w, replica.ErrBadKey.Error(), http.StatusBadRequest)
+		return
+	}
+	if claimed := r.Header.Get("X-Shard"); claimed != "" && claimed != name {
+		http.Error(w, replica.ErrWrongShard.Error(), http.StatusMisdirectedRequest)
+		return
+	}
+	result, err := owner.Execute(replica.Command{
 		Kind:     kind,
 		Client:   client,
 		Sequence: sequence,
@@ -80,7 +101,7 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request, kind replica.Kind,
 	switch {
 	case err == nil:
 	case errors.Is(err, replica.ErrNotLeader), errors.Is(err, replica.ErrClosed):
-		if address := h.leaderAddress(h.replica.Node().Status().Leader); address != "" {
+		if address := h.leaderAddress(owner.Node().Status().Leader); address != "" {
 			w.Header().Set("X-Leader", address)
 		}
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
@@ -124,8 +145,18 @@ func (h *handler) appendTo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) status(w http.ResponseWriter, r *http.Request) {
-	node := h.replica.Node().Status()
+	name := r.URL.Query().Get("shard")
+	if name == "" {
+		name = h.first
+	}
+	owner, ok := h.replicas[name]
+	if !ok {
+		http.Error(w, "unknown shard", http.StatusNotFound)
+		return
+	}
+	node := owner.Node().Status()
 	answer := Status{
+		Shard:         name,
 		ID:            node.ID,
 		Role:          node.Role.String(),
 		Term:          node.Term,

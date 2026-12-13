@@ -68,6 +68,14 @@ kvctl -nodes ... append journal "entry;"
 kvctl -nodes ... status
 ```
 
+To split the keys over several Raft groups, start every node with the same `-shards N` (default 1) and give `kvctl` and `kvbench` the same number. Every node then holds one replica of each shard, each shard has its own leader, log and engine, and all shards share the node's Raft port and HTTP port:
+
+```
+lsmkv -id 0 -raft ... -http ... -dir ./data0 -shards 3
+kvctl -nodes ... -shards 3 put hello world
+kvctl -nodes ... -shards 3 status
+```
+
 HTTP API: `PUT /kv/{key}`, `GET /kv/{key}`, `DELETE /kv/{key}`, `POST /append/{key}`, `GET /status`. A node that is not the leader answers `503` with an `X-Leader` header pointing at the leader. `504` means the command timed out (it may or may not have been applied). Requests can carry `X-Client-Id` and `X-Sequence` headers; a retry with the same pair is executed once. Without them the server gives each request a fresh identity, so a retried request is a new command.
 
 `-sync=false` turns fsync off (for benchmarks and process-crash tests). `-sync-raft` and `-sync-engine` control the two logs separately.
@@ -90,6 +98,7 @@ About 170 test functions, roughly 6,900 lines of tests next to 4,900 lines of co
 | The checker itself can fail | It is checked against a brute-force search on random histories, and deliberately broken stores must be rejected: stale reads from a lagging replica (`TestCheckerFlagsStaleReadsFromALaggingReplica`) and duplicate execution when retries are not recognised (`TestCheckerFlagsDuplicateExecutionWhenRetriesAreNotRecognised`) |
 | Real processes survive `kill -9` | `e2e` starts three `lsmkv` processes, runs a workload, kills processes at least six times, restarts them, and checks the recorded history (`TestKillingProcessesWithSigkillNeverBreaksLinearizability`) |
 | Sharding | Keys only move to a newly added shard, removing a shard only moves its own keys, plain modulo hashing is shown to move almost everything, and losing one Raft group leaves the others serving |
+| Sharding works in the real server | Three `lsmkv` processes with three shards each: every shard gets its own leader and log, keys reach their owning shard, a killed node comes back and every key is still there, and a client built with a different shard count is refused instead of misplacing keys (`TestEveryShardHasItsOwnLeaderAndLogAndKeysGoToTheirOwner`, `TestShardedClusterKeepsEveryKeyWhenANodeIsKilledAndComesBack`, `TestClientWithADifferentShardCountIsRefusedInsteadOfMisplacingKeys`) |
 
 Beyond the tests, I injected bugs by hand into the engine, Raft, the checker and the ring (one small change at a time, each of which should make some test fail). The ones that no test caught led to new tests; a few turned out to be changes that do not alter behaviour and were left out.
 
@@ -134,7 +143,7 @@ Reproduce: `bash scripts/bench.sh` (cluster, with fsync on and off), `bash scrip
 - **Reads are served by the leader only.** They use ReadIndex (a heartbeat round to a majority, no log entry), so a read costs one round trip. Followers do not serve reads, and leader leases are not implemented.
 - **No snapshots or log compaction.** The Raft log only grows, and a node that rejoins replays it from the start.
 - **No membership changes**, and no live resharding: the ring can be changed in the library, but data does not move.
-- **One Raft group per `lsmkv` process.** `Router` and `ring` shard keys across several groups and are tested together, but the server binary and `kvctl` run a single group. There are no cross-shard operations.
+- **The number of shards is fixed when the cluster is created.** Nodes, `kvctl` and `kvbench` must be started with the same `-shards`; a client that disagrees is refused, but changing the count of a running cluster is not supported. There are no cross-shard operations.
 - **Scan is not replicated:** it reads one node's engine directly.
 - **Client dedup records are never garbage collected.**
 - **No pre-vote**, so a node that was cut off and comes back with a higher term can force an election.

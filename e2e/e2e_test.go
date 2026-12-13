@@ -25,6 +25,7 @@ type processes struct {
 	dir      string
 	raft     []string
 	http     []string
+	shards   int
 	mu       sync.Mutex
 	commands []*exec.Cmd
 	exited   []chan struct{}
@@ -50,6 +51,11 @@ func freeAddresses(t *testing.T, count int) []string {
 
 func newProcesses(t *testing.T, size int) *processes {
 	t.Helper()
+	return newShardedProcesses(t, size, 1)
+}
+
+func newShardedProcesses(t *testing.T, size, shards int) *processes {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("starts real processes")
 	}
@@ -66,6 +72,7 @@ func newProcesses(t *testing.T, size int) *processes {
 		dir:      directory,
 		raft:     freeAddresses(t, size),
 		http:     freeAddresses(t, size),
+		shards:   shards,
 		commands: make([]*exec.Cmd, size),
 		exited:   make([]chan struct{}, size),
 	}
@@ -87,6 +94,7 @@ func (p *processes) start(id int) {
 		"-raft", strings.Join(p.raft, ","),
 		"-http", strings.Join(p.http, ","),
 		"-dir", filepath.Join(p.dir, fmt.Sprintf("node-%d", id)),
+		"-shards", fmt.Sprint(p.shards),
 		"-sync=false")
 	logFile, err := os.OpenFile(filepath.Join(p.dir, fmt.Sprintf("node-%d.log", id)), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -144,12 +152,16 @@ func (p *processes) servers() []replica.Server {
 }
 
 func (p *processes) statuses() map[int]httpapi.Status {
+	return p.statusesOf("")
+}
+
+func (p *processes) statusesOf(shard string) map[int]httpapi.Status {
 	found := map[int]httpapi.Status{}
 	for index, url := range p.urls() {
 		if !p.running(index) {
 			continue
 		}
-		if status, err := httpapi.NewClient(url, time.Second).Status(); err == nil {
+		if status, err := httpapi.NewClient(url, time.Second).StatusOf(shard); err == nil {
 			found[index] = status
 		}
 	}

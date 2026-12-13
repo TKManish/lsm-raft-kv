@@ -10,11 +10,12 @@ import (
 	"time"
 
 	"github.com/TKManish/lsm-raft-kv/httpapi"
-	"github.com/TKManish/lsm-raft-kv/replica"
+	"github.com/TKManish/lsm-raft-kv/ring"
 )
 
 func main() {
 	nodes := flag.String("nodes", "http://127.0.0.1:8000,http://127.0.0.1:8001,http://127.0.0.1:8002", "comma separated http addresses of the group")
+	shards := flag.Int("shards", 1, "number of shards the cluster was started with")
 	wait := flag.Duration("wait", 20*time.Second, "how long to keep retrying")
 	flag.Parse()
 	args := flag.Args()
@@ -22,29 +23,27 @@ func main() {
 		usage()
 	}
 
-	var clients []*httpapi.Client
-	var servers []replica.Server
-	for _, address := range strings.Split(*nodes, ",") {
-		client := httpapi.NewClient(address, 3*time.Second)
-		clients = append(clients, client)
-		servers = append(servers, client)
-	}
+	addresses := strings.Split(*nodes, ",")
 
 	if args[0] == "status" {
-		for index, client := range clients {
-			status, err := client.Status()
-			if err != nil {
-				fmt.Printf("node %d %s unreachable\n", index, client.Address())
-				continue
+		for _, name := range ring.ShardNames(*shards) {
+			for index, address := range addresses {
+				client := httpapi.NewClient(address, 3*time.Second)
+				status, err := client.StatusOf(name)
+				if err != nil {
+					fmt.Printf("%s node %d %s unreachable\n", name, index, address)
+					continue
+				}
+				fmt.Printf("%s node %d %s role=%s term=%d leader=%d commit=%d applied=%d\n", name, status.ID, address, status.Role, status.Term, status.Leader, status.CommitIndex, status.Applied)
 			}
-			fmt.Printf("node %d %s role=%s term=%d leader=%d commit=%d applied=%d\n", status.ID, client.Address(), status.Role, status.Term, status.Leader, status.CommitIndex, status.Applied)
 		}
 		return
 	}
 
 	var random [8]byte
 	rand.Read(random[:])
-	clerk := replica.NewClerk(servers, binary.BigEndian.Uint64(random[:]), *wait)
+	clerk, err := httpapi.NewRouter(addresses, *shards, binary.BigEndian.Uint64(random[:]), 3*time.Second, *wait)
+	check(err)
 
 	switch {
 	case args[0] == "put" && len(args) == 3:
@@ -74,6 +73,6 @@ func check(err error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: kvctl [-nodes a,b,c] put KEY VALUE | get KEY | delete KEY | append KEY VALUE | status")
+	fmt.Fprintln(os.Stderr, "usage: kvctl [-nodes a,b,c] [-shards N] put KEY VALUE | get KEY | delete KEY | append KEY VALUE | status")
 	os.Exit(2)
 }

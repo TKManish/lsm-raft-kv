@@ -57,7 +57,7 @@ func (c *Clerk) do(kind Kind, key, value []byte) (Result, error) {
 		if err == nil {
 			return result, nil
 		}
-		if errors.Is(err, ErrBadKey) {
+		if errors.Is(err, ErrBadKey) || errors.Is(err, ErrWrongShard) {
 			return Result{}, err
 		}
 		c.hint = (c.hint + 1) % len(c.servers)

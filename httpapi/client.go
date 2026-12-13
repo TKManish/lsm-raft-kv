@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"github.com/TKManish/lsm-raft-kv/replica"
+	"github.com/TKManish/lsm-raft-kv/ring"
 )
 
 type Client struct {
-	base string
-	http *http.Client
+	base  string
+	shard string
+	http  *http.Client
 }
 
 var sharedTransport = &http.Transport{
@@ -30,6 +32,12 @@ func NewClient(baseURL string, timeout time.Duration) *Client {
 		base: strings.TrimRight(baseURL, "/"),
 		http: &http.Client{Timeout: timeout, Transport: sharedTransport},
 	}
+}
+
+func (c *Client) ForShard(name string) *Client {
+	copied := *c
+	copied.shard = name
+	return &copied
 }
 
 func (c *Client) Address() string {
@@ -54,6 +62,9 @@ func (c *Client) Execute(command replica.Command) (replica.Result, error) {
 	}
 	if err != nil {
 		return replica.Result{}, err
+	}
+	if c.shard != "" {
+		request.Header.Set("X-Shard", c.shard)
 	}
 	request.Header.Set("X-Client-Id", strconv.FormatUint(command.Client, 10))
 	request.Header.Set("X-Sequence", strconv.FormatUint(command.Sequence, 10))
@@ -81,12 +92,22 @@ func (c *Client) Execute(command replica.Command) (replica.Result, error) {
 		return replica.Result{}, replica.ErrTimeout
 	case http.StatusServiceUnavailable:
 		return replica.Result{}, replica.ErrNotLeader
+	case http.StatusMisdirectedRequest:
+		return replica.Result{}, replica.ErrWrongShard
 	}
 	return replica.Result{}, fmt.Errorf("httpapi: unexpected status %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
 }
 
 func (c *Client) Status() (Status, error) {
-	response, err := c.http.Get(c.base + "/status")
+	return c.StatusOf("")
+}
+
+func (c *Client) StatusOf(shard string) (Status, error) {
+	address := c.base + "/status"
+	if shard != "" {
+		address += "?shard=" + url.QueryEscape(shard)
+	}
+	response, err := c.http.Get(address)
 	if err != nil {
 		return Status{}, err
 	}
@@ -96,4 +117,15 @@ func (c *Client) Status() (Status, error) {
 		return Status{}, err
 	}
 	return status, nil
+}
+
+func NewRouter(addresses []string, shards int, client uint64, timeout, deadline time.Duration) (*replica.Router, error) {
+	hash := ring.Standard(shards)
+	groups := map[string][]replica.Server{}
+	for _, name := range hash.Shards() {
+		for _, address := range addresses {
+			groups[name] = append(groups[name], NewClient(address, timeout).ForShard(name))
+		}
+	}
+	return replica.NewRouter(hash, groups, client, deadline)
 }

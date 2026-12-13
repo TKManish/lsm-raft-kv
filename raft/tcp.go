@@ -32,16 +32,25 @@ func (s *RPCService) AppendEntries(args AppendArgs, reply *AppendReply) error {
 	return nil
 }
 
+const defaultService = "Raft"
+
 func Serve(listener net.Listener, node *Node) error {
+	return ServeGroups(listener, map[string]*Node{defaultService: node})
+}
+
+func ServeGroups(listener net.Listener, nodes map[string]*Node) error {
 	server := rpc.NewServer()
-	if err := server.RegisterName("Raft", &RPCService{node: node}); err != nil {
-		return err
+	for service, node := range nodes {
+		if err := server.RegisterName(service, &RPCService{node: node}); err != nil {
+			return err
+		}
 	}
 	server.Accept(listener)
 	return nil
 }
 
 type TCPTransport struct {
+	service   string
 	addresses []string
 	self      int
 	timeout   time.Duration
@@ -51,7 +60,12 @@ type TCPTransport struct {
 }
 
 func NewTCPTransport(self int, addresses []string, timeout time.Duration) *TCPTransport {
+	return NewGroupTransport(defaultService, self, addresses, timeout)
+}
+
+func NewGroupTransport(service string, self int, addresses []string, timeout time.Duration) *TCPTransport {
 	return &TCPTransport{
+		service:   service,
 		addresses: addresses,
 		self:      self,
 		timeout:   timeout,
@@ -61,7 +75,7 @@ func NewTCPTransport(self int, addresses []string, timeout time.Duration) *TCPTr
 
 func (t *TCPTransport) RequestVote(to int, args VoteArgs) (VoteReply, error) {
 	var reply VoteReply
-	if err := t.call(to, "Raft.RequestVote", args, &reply); err != nil {
+	if err := t.call(to, t.service+".RequestVote", args, &reply); err != nil {
 		return VoteReply{}, err
 	}
 	return reply, nil
@@ -69,7 +83,7 @@ func (t *TCPTransport) RequestVote(to int, args VoteArgs) (VoteReply, error) {
 
 func (t *TCPTransport) AppendEntries(to int, args AppendArgs) (AppendReply, error) {
 	var reply AppendReply
-	if err := t.call(to, "Raft.AppendEntries", args, &reply); err != nil {
+	if err := t.call(to, t.service+".AppendEntries", args, &reply); err != nil {
 		return AppendReply{}, err
 	}
 	return reply, nil
